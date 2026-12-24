@@ -780,10 +780,16 @@
       <span>运行日志</span>
       <button id="btn-log-close">×</button>
     </div>
+    <div id="task-progress" hidden>
+      <strong></strong>
+      <progress max="100"></progress>
+      <small></small>
+    </div>
     <pre id="log-body"></pre>
   </div>
 </div>
 <script src="vendor/d3.min.js"></script>
+<script src="task-progress.js"></script>
 <script src="app.js"></script>
   <!-- 打赏弹窗 -->
   <div id="donate-modal" class="cat-modal" hidden>

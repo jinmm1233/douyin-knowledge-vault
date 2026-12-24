@@ -79,7 +79,11 @@ function appendLog(chunk) {
     if (mlog) { mlog.textContent += String(chunk); mlog.scrollTop = mlog.scrollHeight; }
   }
 }
-window.api.onLog(appendLog);
+const taskProgress = createTaskProgress($("task-progress"), appendLog);
+window.api.onLog(chunk => {
+  appendLog(chunk);
+  taskProgress.receive(chunk);
+});
 
 function openLogPanel() { $("log-panel").hidden = false; }
 $("btn-log-close").addEventListener("click", () => { $("log-panel").hidden = true; });
@@ -357,7 +361,7 @@ $("dash-refresh").addEventListener("click", loadOverview);
 $("dash-process-one").addEventListener("click", async () => {
   openLogPanel();
   appendLog("\n==== 开始处理 1 条 ====\n");
-  const res = await window.api.runPipeline(settings, ["sync", "--pending", "1", "--order", "recent"]);
+  const res = await taskProgress.track(1, () => window.api.runPipeline(settings, ["sync", "--pending", "1", "--order", "recent"]));
   if (res && res.error) {
     appendLog(`\n[错误] ${res.error}\n`);
     if (res.needVault) switchPage("settings");
@@ -369,7 +373,7 @@ $("dash-process-one").addEventListener("click", async () => {
 $("dash-batch").addEventListener("click", async () => {
   openLogPanel();
   appendLog("\n==== 批量处理 20 条（最新收藏优先，断网自动续跑）====\n");
-  const res = await window.api.runPipeline(settings, ["sync", "--pending", "20", "--order", "recent"]);
+  const res = await taskProgress.track(20, () => window.api.runPipeline(settings, ["sync", "--pending", "20", "--order", "recent"]));
   if (res && res.error) {
     appendLog(`\n[错误] ${res.error}\n`);
     if (res.needVault) switchPage("settings");
@@ -521,7 +525,7 @@ async function runCollectFlow(mode) {
   if (runBtn) { runBtn.disabled = true; runBtn.textContent = "处理中…"; }
   let res = null;
   try {
-    res = await window.api.startCollect(settings, payload);
+    res = await taskProgress.track(payload.quickLimit || payload.limit, () => window.api.startCollect(settings, payload));
   } finally {
     if (runBtn) { runBtn.disabled = false; runBtn.textContent = "开始处理收藏"; }
   }

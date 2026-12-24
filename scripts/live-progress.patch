@@ -1,0 +1,209 @@
+--- a/python/transcribe.py
++++ b/python/transcribe.py
+@@ -4,4 +4,5 @@
+ import hashlib
+ import json
++import sys
+ import os
+ from pathlib import Path
+@@ -103,5 +104,11 @@
+     segments: list[dict] = []
+     words: list[dict] = []
++    last_percent = -1
+     for segment in segments_iter:
++        if info.duration > 0:
++            percent = min(99, int(100 * segment.end / info.duration))
++            if percent > last_percent:
++                print(f"[asr] {percent}% {int(segment.end)}/{int(info.duration)}s", file=sys.stderr, flush=True)
++                last_percent = percent
+         entry = {
+             "start": round(segment.start, 3),
+--- a/src/transcribe.mjs
++++ b/src/transcribe.mjs
+@@ -17,5 +17,14 @@
+     const timer = setTimeout(() => { child.kill(); reject(new Error("transcription timed out")); }, timeoutMs);
+     child.stdout.on("data", chunk => { stdout += chunk; });
+-    child.stderr.on("data", chunk => { stderr += chunk; });
++    let pending = "";
++    child.stderr.setEncoding("utf8");
++    child.stderr.on("data", chunk => {
++      stderr += chunk;
++      const lines = (pending + chunk).split(/\r?\n/);
++      pending = lines.pop().slice(-256);
++      for (const line of lines) {
++        if (/^\[asr\] \d+% \d+\/\d+s$/.test(line)) process.stderr.write(line + "\n");
++      }
++    });
+     child.on("error", error => { clearTimeout(timer); reject(error); });
+     child.on("close", code => {
+@@ -183,5 +192,7 @@
+     };
+   }
++  process.stderr.write("[阶段] 检查转录模型\n");
+   const modelPath = await ensureModel(config);
++  process.stderr.write("[阶段] 本地语音转录或复用缓存\n");
+   const stdout = await run(config.pythonCommand, [
+     path.join(root, "python", "transcribe.py"),
+--- a/src/workflow.mjs
++++ b/src/workflow.mjs
+@@ -688,4 +688,5 @@
+         let item = store.get(row.aweme_id);
+         if (!item.media_path || !fs.existsSync(item.media_path)) {
++          process.stderr.write("[阶段] 下载并校验媒体\n");
+           const artifact = await freezeMedia(row, config);
+           store.markMediaFrozen(row.aweme_id, artifact);
+@@ -708,8 +709,10 @@
+             item = store.get(row.aweme_id);
+             // 直接走后续笔记生成流程
++            process.stderr.write("[阶段] 提炼知识\n");
+             const knowledgeArtifact = await extractKnowledge(item, config);
+             store.markExtracted(item.aweme_id, knowledgeArtifact);
+             stage = "extracted";
+             item = store.get(row.aweme_id);
++            process.stderr.write("[阶段] 写入笔记\n");
+             const note = writeObsidianNote(item, config);
+             store.markWritten(item.aweme_id, note, "未分类", "", "");
+@@ -722,4 +725,5 @@
+         let transcriptArtifact;
+         if (item.is_image) {
++          process.stderr.write("[阶段] 识别图片文字\n");
+           const ocrResult = await recognizeImages(item, config);
+           const transcript = JSON.stringify({
+@@ -735,7 +739,9 @@
+           };
+         } else {
++          process.stderr.write("[阶段] 准备转录\n");
+           transcriptArtifact = await transcribeMedia(item, config);
+         }
+         store.markTranscribed(item.aweme_id, transcriptArtifact);
++        process.stderr.write("[阶段] " + (transcriptArtifact.resumed ? "已复用转录缓存" : "转录完成") + "\n");
+         fallbackTranscript = transcriptArtifact;
+         stage = "transcribed";
+@@ -746,4 +752,5 @@
+         if (config.plaintextTranscript && config.processingMode !== "plaintext") {
+           try {
++            process.stderr.write("[阶段] 整理转录稿\n");
+             const plain = await buildPlaintext(item, config, transcriptArtifact);
+             process.stderr.write(`${JSON.stringify({ notice: "已生成纯文本转录稿", aweme_id: item.aweme_id, chars: plain.chars, ai: plain.punctuated, note: plain.note })}\n`);
+@@ -777,4 +784,5 @@
+           continue;
+         }
++        process.stderr.write("[阶段] 提炼知识\n");
+         const knowledgeArtifact = await extractKnowledge(item, config);
+         store.markExtracted(item.aweme_id, knowledgeArtifact);
+@@ -814,4 +822,5 @@
+           process.stdout.write(`${JSON.stringify({ notice: "内容被判为可跳过类型但有实质内容，已保留生成笔记", aweme_id: item.aweme_id, contentType })}\n`);
+         }
++        process.stderr.write("[阶段] 写入笔记\n");
+         const note = writeObsidianNote(item, config);
+         const meta = knowledgeMeta(item);
+@@ -819,4 +828,5 @@
+         registerNoteInTree(config, item, meta);
+         const mediaRemoved = deleteMediaIfConfigured(config, item);
++        process.stderr.write("[阶段] 检查关联笔记\n");
+         const consensusResult = config.consensusSemantic
+           ? await runSemanticConsensus(config, store, store.get(row.aweme_id)).catch(error => ({ matched: 0, notesUpdated: 0, error: String(error?.message || error) }))
+--- a/src/knowledge.mjs
++++ b/src/knowledge.mjs
+@@ -227,6 +227,4 @@
+     throw new Error("OpenAI-compatible extraction requires DOK_LLM_API_KEY and DOK_LLM_MODEL");
+   }
+-  const controller = new AbortController();
+-  const timer = setTimeout(() => controller.abort(), 120000);
+   const forced = String(forcedMajor || "").trim();
+   const categoryRules = [];
+@@ -265,34 +263,57 @@
+     transcriptForPrompt(transcript),
+   ].join("\n");
+-  let response;
+-  try {
+-    response = await fetch(`${config.llmBaseUrl}/chat/completions`, {
+-      method: "POST",
+-      headers: {
+-        "content-type": "application/json",
+-        authorization: `Bearer ${config.llmApiKey}`,
+-      },
+-      body: JSON.stringify({
+-        model: config.llmModel,
+-        temperature: 0.1,
+-        // 输出预算跟着详细度走：详细档内容长，给到 8000；精简档 3000 足够且更快更省
+-        max_tokens: TOKEN_BUDGET[detailLevelOf(config)],
+-        response_format: { type: "json_object" },
+-        messages: [
+-          { role: "system", content: "你是严谨的知识提取器。保留来源时间戳，区分观点、行动和待核实主张。所有输出一律使用简体中文，引用原文时也转写为简体。" },
+-          { role: "user", content: prompt },
+-        ],
+-      }),
+-      signal: controller.signal,
+-    });
+-  } finally {
+-    clearTimeout(timer);
+-  }
+-  if (!response.ok) throw new Error(friendlyAIError(response.status, await response.text().catch(() => "")));
+-  const payload = await response.json();
+-  recordApiUsage(config, payload);
+-  const content = String(payload?.choices?.[0]?.message?.content || "").replace(/^```(?:json)?\s*|\s*```$/gu, "");
+-  const result = parseJsonResponse(content);
+-  result.schemaVersion = KNOWLEDGE_SCHEMA_VERSION;
+-  return result;
++  const deepseek = new URL(config.llmBaseUrl).hostname === "api.deepseek.com" &&
++    /^deepseek-v4(?:\.\d+)?-(flash|pro)$/i.test(config.llmModel);
++  for (let attempt = 0; attempt < 2; attempt++) {
++    const controller = new AbortController();
++    const timer = setTimeout(() => controller.abort(new Error("AI 提炼超过 120 秒")), 120000);
++    const compact = attempt ? "\n本次优先精简为 3 个核心要点，保留必需字段。直接以 { 开始，返回完整 JSON 对象。" : "";
++    process.stderr.write("[阶段] " + (attempt ? "精简后重试 AI 提炼（仅一次）" : "等待 AI 提炼结果") + "\n");
++    let payload;
++    try {
++      const response = await fetch(`${config.llmBaseUrl}/chat/completions`, {
++        method: "POST",
++        headers: {
++          "content-type": "application/json",
++          authorization: `Bearer ${config.llmApiKey}`,
++        },
++        body: JSON.stringify({
++          model: config.llmModel,
++          ...(deepseek ? { thinking: { type: "disabled" } } : {}),
++          temperature: 0.1,
++          // 输出预算跟着详细度走：详细档内容长，给到 8000；精简档 3000 足够且更快更省
++          max_tokens: TOKEN_BUDGET[detailLevelOf(config)],
++          response_format: { type: "json_object" },
++          messages: [
++            { role: "system", content: "你是严谨的知识提取器。保留来源时间戳，区分观点、行动和待核实主张。所有输出一律使用简体中文，引用原文时也转写为简体。" },
++            { role: "user", content: prompt + compact },
++          ],
++        }),
++        signal: controller.signal,
++      });
++      if (!response.ok) throw new Error(friendlyAIError(response.status, await response.text().catch(() => "")));
++      payload = await response.json();
++    } finally {
++      clearTimeout(timer);
++    }
++    recordApiUsage(config, payload);
++    const choice = payload?.choices?.[0];
++    const reason = choice?.finish_reason || "unknown";
++    const content = String(choice?.message?.content || "").trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gu, "").trim();
++    const usage = payload?.usage;
++    process.stderr.write("[AI] 结束原因 " + reason + "，正文 " + content.length + " 字符，输出 token " +
++      (usage?.completion_tokens ?? "未知") + "，推理 token " + (usage?.completion_tokens_details?.reasoning_tokens ?? "未知") + "\n");
++    if (!choice || !["stop", "length", "unknown"].includes(reason)) throw new Error("AI 未正常返回，结束原因 " + reason);
++    try {
++      if (reason === "length") throw new Error("AI 输出达到 token 上限，结果可能被截断");
++      if (!content) throw new Error("AI 返回空正文或仅有空白字符");
++      const result = parseJsonResponse(content);
++      if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("AI 返回的 JSON 顶层不是对象");
++      result.schemaVersion = KNOWLEDGE_SCHEMA_VERSION;
++      return result;
++    } catch (error) {
++      if (attempt) throw error;
++      process.stderr.write("[AI] " + error.message + "\n");
++    }
++  }
+ }
+@@ -315,4 +336,4 @@
+     } catch {}
+   }
+-  throw new Error(`AI 返回内容不是合法 JSON：${trimmed.slice(0, 120)}`);
++  throw new Error("AI 正文无法解析为 JSON");
+ }

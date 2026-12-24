@@ -2352,3 +2352,21 @@ body.skin-light .new-table .tag.tag-low {
   color: #475569;
   border-color: rgba(15, 23, 42, 0.16);
 }
+
+#task-progress {
+  padding: 14px 16px;
+  background: rgba(79, 177, 230, .09);
+  color: #d9f5ff;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+#task-progress progress {
+  display: block;
+  margin: 9px 0;
+  width: 100%;
+  height: 8px;
+  accent-color: #61dafa;
+}
+#task-progress small { color: #b6c9e3; }
+#task-progress[data-failed="true"] strong { color: #ff9f96; }
+#task-progress[hidden], #task-progress progress[hidden] { display: none; }
