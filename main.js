@@ -686,101 +686,80 @@ ipcMain.handle("collects:start", (event, settings, payload) => {
     return Promise.resolve({ ok: false, error: "上一次任务还没收尾（sync.lock 未释放），稍等几秒或点「强制停止」再试" });
   }
   collectRunning = true;
-  return new Promise((resolve) => {
-    const send = (s) => event.sender.send("pipeline:log", s);
-    const opts = payload || {};
-    const mode = opts.mode || "all"; // all=收藏视频(全部收藏) folder=指定收藏夹
-    const collectsId = String(opts.collectsId || "").trim();
-    const collectsName = String(opts.collectsName || "").trim();
-    // 要处理多少条：按数量模式下以「确认条数」为准（以前这里只用每日上限，导致"设了 3 条"根本不生效）
-    const isCountMode = settings.processMode === "count" && Number(settings.countLimit) > 0;
-    const limit = isCountMode
-      ? Math.max(1, Number(settings.countLimit))
-      : Math.max(1, Number(opts.limit || 0));
-    // 采集上限必须和处理条数分开：采集要全量（否则会把"库里只有 3 条"当真，收藏夹永远同步不全）
-    const collectLimit = Math.max(limit, Number(settings.collectorMaxItems) || 3000);
-    const startDate = String(opts.startDate || "").trim();
-    const collectOut = path.join(settings.projectPath, "var",
-      mode === "folder" && collectsId ? `api-collection-${collectsId}.json` : "api-collection.json");
-    let cancelled = false;
-    const onCancel = () => { cancelled = true; };
-    event.sender.once("pipeline:cancel", onCancel);
-    const cleanup = () => event.sender.removeListener("pipeline:cancel", onCancel);
+  const send = (text) => event.sender.send("pipeline:log", text);
+  let cancelled = false;
+  const cancel = () => { cancelled = true; };
+  event.sender.once("pipeline:cancel", cancel);
 
-    const stepCollect = () => new Promise((stepResolve) => {
-      const args = ["scripts\\collect-favorites.py", "collect", "--max-items", String(collectLimit), "--output", collectOut];
-      if (mode === "folder" && collectsId) {
-        args.push("--collects-id", collectsId, "--collects-name", collectsName);
-      }
-      send(`[1/3] 正在采集${mode === "folder" ? `收藏夹「${collectsName}」` : "全部收藏"}…\n`);
-      runPython(settings, args, {
-        onData: (c) => send(c),
-        onDone: (code) => {
-          if (cancelled) return stepResolve(false);
-          if (code !== 0) return stepResolve(false);
-          stepResolve(true);
+  function run(launch, args, quiet = false) {
+    return new Promise((resolve, reject) => {
+      let output = "";
+      let errors = "";
+      launch(settings, args, {
+        onData: quiet ? () => {} : send,
+        onOut: chunk => { output += chunk; },
+        onErr: chunk => { errors = (errors + chunk).slice(-1000); },
+        onError: reject,
+        onDone: code => {
+          if (cancelled) return reject(new Error("已取消"));
+          if (code !== 0) return reject(new Error(errors.trim().split("\n").pop() || "任务失败，退出码 " + code));
+          resolve(output);
         },
-        onError: (err) => { send(`采集失败：${err}\n`); stepResolve(false); },
       });
     });
+  }
 
-    const stepIngest = () => new Promise((stepResolve) => {
-      send("[2/3] 导入收藏到知识库…\n");
-      const args = ["ingest"];
-      if (mode === "folder" && collectsId) args.push("--file", collectOut);
-      runCli(settings, args, {
-        onData: (c) => send(c),
-        onDone: (code) => stepResolve(code === 0),
-        onError: (err) => { send(`导入失败：${err}\n`); stepResolve(false); },
-      });
+  return (async () => {
+    const opts = payload || {};
+    const quick = [1, 20].includes(opts.quickLimit) ? opts.quickLimit : 0;
+    const countMode = settings.processMode === "count" && Number(settings.countLimit) > 0;
+    const requested = countMode ? Number(settings.countLimit) : Number(opts.limit) || 1;
+    const limit = quick ? (countMode ? Math.min(quick, requested) : quick) : requested;
+    const start = countMode || settings.processMode === "all" ? "" : String(settings.startDate || "").trim();
+    const scan = countMode ? requested : Math.max(limit, Number(settings.collectorMaxItems) || 3000);
+    const file = path.join(settings.projectPath, "var", "api-desktop-batch.json");
+    const script = app.isPackaged ? path.join(process.resourcesPath, "collect-scope.py")
+      : path.join(__dirname, "scripts", "collect-scope.py");
+    const args = [script, "--limit", String(limit), "--scan-limit", String(scan), "--output", file];
+    if (start) args.push("--start-date", start);
+    if (opts.mode === "folder") {
+      if (!opts.collectsId) throw new Error("请先选择收藏夹");
+      args.push("--collects-id", String(opts.collectsId), "--collects-name", opts.collectsName || "");
+    }
+    send("[1/3] 按收藏顺序查找最多 " + limit + " 条待处理作品" +
+      (start ? "（发布时间自 " + start + " 起，含当天）" : "") + "…\n");
+    const { count } = JSON.parse(await run(runPython, args));
+    if (!Number.isInteger(count) || count < 0 || count > limit) throw new Error("采集条数异常");
+    if (!count) {
+      const message = "本轮检查范围内没有符合条件的待处理收藏";
+      send(message + "\n");
+      return { ok: true, message };
+    }
+    send("[2/3] 导入本轮 " + count + " 条收藏…\n");
+    await run(runCli, ["ingest", "--file", file]);
+    const sync = ["sync", "--pending", String(count), "--order", "recent"];
+    if (opts.mode === "folder") sync.push("--collects-id", String(opts.collectsId));
+    // 部分运行时只支持按队列顺序处理。先核对预演名单，避免空缺由历史条目补位。
+    const preview = await run(runCli, [...sync, "--dry-run"], true);
+    const first = preview.match(/^\{\s*"dryRun"\s*:\s*true,[\s\S]*?^\}/m);
+    const planned = first && JSON.parse(first[0]).items;
+    const selected = JSON.parse(fs.readFileSync(file, "utf8")).items;
+    if (!planned || planned.length !== count || planned.some((row, i) => row.aweme_id !== selected[i]?.aweme_id)) {
+      throw new Error("待处理队列与本轮采集结果不一致，已停止。请检查流水线或运行时版本");
+    }
+    send("[3/3] 开始处理本轮收藏…\n");
+    const output = await run(runCli, sync);
+    const summary = output.match(/^\{\s*"processed"\s*:[\s\S]*$/m);
+    const result = summary ? JSON.parse(summary[0]) : {};
+    if (!result.processed?.length) throw new Error("本轮未处理任何作品，请检查流水线状态");
+    const failed = result.processed.filter(row => row.status === "failed");
+    if (failed.length) throw new Error("本轮有 " + failed.length + " 条处理失败，请查看日志");
+    return { ok: true };
+  })().catch(error => ({ ok: false, cancelled, error: String(error.message || error) }))
+    .finally(() => {
+      event.sender.removeListener("pipeline:cancel", cancel);
+      collectRunning = false;
     });
-
-    const stepSync = (scopeWindowOk) => new Promise((stepResolve) => {
-      send(`[3/3] 开始处理（最多 ${limit} 条，按最新收藏优先；断网自动续跑）…\n`);
-      const args = ["sync", "--pending", String(limit), "--order", "recent"];
-      if (mode === "folder" && collectsId) args.push("--collects-id", collectsId);
-      if (startDate) args.push("--start-date", startDate);
-      // 只在窗口刷新成功时才用它收窄候选，避免用过期窗口把最新收藏挡在外面
-      else if (scopeWindowOk && isCountMode) args.push("--count-window");
-      runCli(settings, args, {
-        onData: (c) => send(c),
-        onDone: (code) => stepResolve(code === 0),
-        onError: (err) => { send(`处理失败：${err}\n`); stepResolve(false); },
-      });
-    });
-
-    // 按数量模式：每次开始处理前把"最近 N 条"快照刷新一次（以前是设置那一刻锁死、过期后静默失效）
-    const stepRefreshCountWindow = () => new Promise((stepResolve) => {
-      if (!isCountMode) return stepResolve(true);
-      send(`[·] 刷新处理范围：最近 ${limit} 条收藏…\n`);
-      runCli(settings, ["configure", "--count-window", String(limit)], {
-        onData: (c) => send(c),
-        onDone: (code) => stepResolve(code === 0),
-        onError: () => stepResolve(true),
-      });
-    });
-
-    (async () => {
-      const okCollect = await stepCollect();
-      if (cancelled) { cleanup(); return resolve({ ok: false, cancelled: true }); }
-      if (!okCollect) {
-        cleanup();
-        const lastBrowser = String(settings.lastLoginBrowserLabel || "").trim();
-        const hint = lastBrowser
-          ? `（上次登录用的是「${lastBrowser}」，登录状态按浏览器分开保存；如果这次自动换成了别的浏览器，需要重新扫码）`
-          : "";
-        return resolve({ ok: false, error: `采集失败：多半是未登录，或浏览器被安全软件拦截${hint}。请到「设置 → 打开抖音扫码登录」用同一个浏览器重新扫码；详情见下方日志` });
-      }
-      const okIngest = await stepIngest();
-      if (cancelled) { cleanup(); return resolve({ ok: false, cancelled: true }); }
-      if (!okIngest) { cleanup(); return resolve({ ok: false, error: "导入失败，请查看日志" }); }
-      const windowOk = await stepRefreshCountWindow();
-      if (cancelled) { cleanup(); return resolve({ ok: false, cancelled: true }); }
-      const okSync = await stepSync(windowOk);
-      cleanup();
-      resolve({ ok: okSync, cancelled: cancelled });
-    })();
-  }).finally(() => { collectRunning = false; });
 });
 
 // ---- 新增收藏：核对与补充 ----

@@ -30,6 +30,7 @@
       "package.json"
     ],
     "extraResources": [
+      { "from": "scripts/collect-scope.py", "to": "collect-scope.py" },
       {
         "from": "build-runtime",
         "to": "dok-runtime",

@@ -207,6 +207,8 @@ FETCH_JS = r"""async ({apiUrl, cursor, count, extraParams}) => {
             author_sec_uid: item.author ? item.author.sec_uid || '' : '',
             play_url: item.video && item.video.play_addr && item.video.play_addr.url_list
                 ? item.video.play_addr.url_list[0] || '' : '',
+            aweme_type: item.aweme_type,
+            images: (item.images || []).map(img => ({url_list: img.url_list || []})),
             duration_seconds: Number(item.video && item.video.duration || 0) / 1000,
             create_time: Number(item.create_time || 0),
             likes: Number((item.statistics && item.statistics.digg_count) || 0),
@@ -248,6 +250,8 @@ FETCH_COLLECTS_VIDEO_JS = r"""async ({apiUrl, cursor, count, collects_id}) => {
             author_sec_uid: item.author ? item.author.sec_uid || '' : '',
             play_url: item.video && item.video.play_addr && item.video.play_addr.url_list
                 ? item.video.play_addr.url_list[0] || '' : '',
+            aweme_type: item.aweme_type,
+            images: (item.images || []).map(img => ({url_list: img.url_list || []})),
             duration_seconds: Number(item.video && item.video.duration || 0) / 1000,
             create_time: Number(item.create_time || 0),
             likes: Number((item.statistics && item.statistics.digg_count) || 0),

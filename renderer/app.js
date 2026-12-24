@@ -354,30 +354,8 @@ $("btn-sched-disable").addEventListener("click", async () => {
 });
 
 $("dash-refresh").addEventListener("click", loadOverview);
-$("dash-process-one").addEventListener("click", async () => {
-  openLogPanel();
-  appendLog("\n==== 开始处理 1 条 ====\n");
-  const res = await window.api.runPipeline(settings, ["sync", "--pending", "1", "--order", "recent"]);
-  if (res && res.error) {
-    appendLog(`\n[错误] ${res.error}\n`);
-    if (res.needVault) switchPage("settings");
-  } else {
-    appendLog(res && res.stopped ? "\n==== 已手动停止 ====\n" : "\n==== 完成 ====\n");
-  }
-  loadOverview();
-});
-$("dash-batch").addEventListener("click", async () => {
-  openLogPanel();
-  appendLog("\n==== 批量处理 20 条（最新收藏优先，断网自动续跑）====\n");
-  const res = await window.api.runPipeline(settings, ["sync", "--pending", "20", "--order", "recent"]);
-  if (res && res.error) {
-    appendLog(`\n[错误] ${res.error}\n`);
-    if (res.needVault) switchPage("settings");
-  } else {
-    appendLog(res && res.stopped ? "\n==== 已手动停止 ====\n" : "\n==== 完成 ====\n");
-  }
-  loadOverview();
-});
+$("dash-process-one").addEventListener("click", () => startCollectFlow(1));
+$("dash-batch").addEventListener("click", () => startCollectFlow(20));
 
 // 总览页暂停/继续（与处理中心页一致：暂停=当前视频处理完后停在下一条之前；继续=接着跑）
 $("dash-pause").addEventListener("click", async () => {
@@ -451,7 +429,21 @@ function dateAskAcknowledged() {
 }
 
 // 开始处理收藏：检查知识库路径 → 检查登录 → 询问日期 → 采集+导入+处理
-async function startCollectFlow() {
+async function startCollectFlow(quickLimit = 0) {
+  const buttons = ["dash-process-one", "dash-batch", "dash-start-collect"].map(id => $(id));
+  if (buttons.some(button => button.disabled)) return;
+  buttons.forEach(button => button.disabled = true);
+  try {
+    await checkAndCollect(quickLimit);
+  } catch (error) {
+    $("collect-status").textContent = String(error);
+    appendLog(String(error) + "\n");
+  } finally {
+    buttons.forEach(button => button.disabled = false);
+  }
+}
+
+async function checkAndCollect(quickLimit) {
   const status = $("collect-status");
   // 没有知识库路径时先拦：否则整批跑完才在写笔记时失败，白耗时间和 API 费用
   if (!String(settings.vaultPath || "").trim()) {
@@ -498,18 +490,18 @@ async function startCollectFlow() {
         switchPage("settings");
         return;
       }
-      runCollectFlow(mode);
+      return runCollectFlow(mode, quickLimit);
     });
     return;
   }
-  runCollectFlow(mode);
+  return runCollectFlow(mode, quickLimit);
 }
 
-async function runCollectFlow(mode) {
+async function runCollectFlow(mode, quickLimit) {
   const status = $("collect-status");
   status.textContent = "开始处理收藏…（进度见流水线日志）";
   openLogPanel();
-  const payload = { mode, startDate: (settings.startDate || "").trim(), limit: Math.max(1, Number(settings.dailyLimit) || 100) };
+  const payload = { mode, quickLimit, startDate: (settings.startDate || "").trim(), limit: Math.max(1, Number(settings.dailyLimit) || 100) };
   if (mode === "folder") {
     const select = $("collect-folder-select");
     payload.collectsId = select.value;
@@ -526,11 +518,11 @@ async function runCollectFlow(mode) {
     if (runBtn) { runBtn.disabled = false; runBtn.textContent = "开始处理收藏"; }
   }
   appendLog(res && res.cancelled ? "\n==== 已取消 ====\n" : res && res.ok ? "\n==== 本轮完成 ====\n" : `\n==== 处理结束（${(res && res.error) || "部分失败，见日志"}）====\n`);
-  status.textContent = res && res.ok ? "本轮处理完成" : ((res && res.error) || "处理结束，详见日志");
-  if (res && res.ok) celebrate($("dash-start-collect"));
+  status.textContent = res && res.ok ? (res.message || "本轮处理完成") : ((res && res.error) || "处理结束，详见日志");
+  if (res && res.ok && !res.message) celebrate($("dash-start-collect"));
   loadOverview();
 }
-$("dash-start-collect").addEventListener("click", startCollectFlow);
+$("dash-start-collect").addEventListener("click", () => startCollectFlow());
 
 /* ================= 知识库（逐层卡片墙 + 全屏阅读） ================= */
 const DOT_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ef4444", "#14b8a6", "#f97316", "#0ea5e9", "#84cc16", "#ec4899", "#6366f1", "#06b6d4"];
